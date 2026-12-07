@@ -1,0 +1,45 @@
+name: Incidente
+description: Registrar, priorizar y dar seguimiento a un incidente de Turi-Mar
+title: "[Incidente] "
+body:
+  - type: textarea
+    id: resumen
+    attributes:
+      label: Resumen y servicio afectado
+      description: Describe el impacto observado. No incluyas secretos ni datos personales.
+    validations:
+      required: true
+  - type: dropdown
+    id: impacto
+    attributes:
+      label: Impacto
+      options:
+        - "3 - Alto: servicio principal no disponible o muchos usuarios afectados"
+        - "2 - Medio: funcionalidad degradada o grupo limitado afectado"
+        - "1 - Bajo: impacto menor o alternativa disponible"
+    validations:
+      required: true
+  - type: dropdown
+    id: urgencia
+    attributes:
+      label: Urgencia
+      options:
+        - "3 - Alta: requiere atencion inmediata"
+        - "2 - Media: requiere atencion durante el dia"
+        - "1 - Baja: puede planificarse"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduccion
+    attributes:
+      label: Evidencia y pasos para reproducir
+      description: Incluye fecha/hora, entorno, pasos y enlaces a capturas o logs redactados.
+    validations:
+      required: true
+  - type: textarea
+    id: mitigacion
+    attributes:
+      label: Mitigacion y resolucion
+      description: Completar durante el seguimiento con responsable, commit/despliegue y validacion.
+    validations:
+      required: false

@@ -1,19 +1,59 @@
 use axum::{
-    extract::State,
+    extract::{MatchedPath, Request, State},
+    http::StatusCode,
+    middleware::{self, Next},
+    response::Response,
     routing::{delete, get, post, put},
     Json, Router,
 };
 use serde::Serialize;
 use sqlx::PgPool;
-use std::collections::HashMap;
-use std::env;
-use std::net::SocketAddr;
+use std::{
+    collections::HashMap,
+    env,
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
+    time::{Duration, Instant},
+};
 use tower_http::cors::CorsLayer;
 
 mod db;
 mod error;
 mod handlers;
 mod models;
+
+const SLOW_REQUEST_THRESHOLD: Duration = Duration::from_secs(1);
+const CRITICAL_REQUEST_THRESHOLD: Duration = Duration::from_secs(5);
+const DATABASE_HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
+
+static STARTED_AT: OnceLock<Instant> = OnceLock::new();
+
+#[derive(Default)]
+struct RequestMetrics {
+    total_requests: AtomicU64,
+    failed_requests: AtomicU64,
+    slow_requests: AtomicU64,
+}
+
+#[derive(Clone)]
+struct AppState {
+    pool: PgPool,
+    metrics: Arc<RequestMetrics>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MetricsSnapshot {
+    uptime_seconds: u64,
+    total_requests: u64,
+    failed_requests: u64,
+    slow_requests: u64,
+    slow_request_threshold_ms: u64,
+    critical_request_threshold_ms: u64,
+}
 
 #[derive(Serialize)]
 struct StatusResponse {
@@ -22,12 +62,82 @@ struct StatusResponse {
     database: String,
 }
 
+async fn observe_requests(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let method = request.method().to_string();
+    let path = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|matched_path| matched_path.as_str().to_string())
+        .unwrap_or_else(|| "unmatched".to_string());
+    let started_at = Instant::now();
+    let response = next.run(request).await;
+    let elapsed = started_at.elapsed();
+    let status = response.status();
+
+    state.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
+    if status.is_server_error() {
+        state
+            .metrics
+            .failed_requests
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    let is_slow = elapsed >= SLOW_REQUEST_THRESHOLD;
+    if is_slow {
+        state.metrics.slow_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let level = if status.is_server_error() || elapsed >= CRITICAL_REQUEST_THRESHOLD {
+        "error"
+    } else if is_slow {
+        "warning"
+    } else {
+        "info"
+    };
+
+    println!(
+        "{}",
+        serde_json::json!({
+            "level": level,
+            "event": "http_request",
+            "method": method,
+            "path": path,
+            "status": status.as_u16(),
+            "duration_ms": elapsed.as_millis()
+        })
+    );
+
+    response
+}
+
+async fn live_check() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "status": "ok",
+        "message": "Proceso backend activo"
+    }))
+}
+
+async fn metrics_check(State(state): State<AppState>) -> Json<MetricsSnapshot> {
+    let uptime = STARTED_AT.get().map(Instant::elapsed).unwrap_or_default();
+
+    Json(MetricsSnapshot {
+        uptime_seconds: uptime.as_secs(),
+        total_requests: state.metrics.total_requests.load(Ordering::Relaxed),
+        failed_requests: state.metrics.failed_requests.load(Ordering::Relaxed),
+        slow_requests: state.metrics.slow_requests.load(Ordering::Relaxed),
+        slow_request_threshold_ms: SLOW_REQUEST_THRESHOLD.as_millis() as u64,
+        critical_request_threshold_ms: CRITICAL_REQUEST_THRESHOLD.as_millis() as u64,
+    })
+}
+
 // Menú en formato JSON indexado actualizado según la nueva especificación
 async fn api_index() -> Json<serde_json::Value> {
     let mut endpoints = HashMap::new();
-    
+
     // Health & Auth
     endpoints.insert("health_check", "GET /api/health");
+    endpoints.insert("liveness_check", "GET /api/live");
+    endpoints.insert("metrics", "GET /api/metrics");
     endpoints.insert("login_auth", "POST /api/auth/login");
     endpoints.insert("registro_auth", "POST /api/auth/register");
 
@@ -122,21 +232,67 @@ async fn api_index() -> Json<serde_json::Value> {
     }))
 }
 
-async fn health_check(State(pool): State<PgPool>) -> Json<StatusResponse> {
-    let db_status = match sqlx::query("SELECT 1").execute(&pool).await {
-        Ok(_) => "Connected".to_string(),
-        Err(e) => format!("Error: {}", e),
+async fn health_check(State(state): State<AppState>) -> (StatusCode, Json<StatusResponse>) {
+    let db_check = tokio::time::timeout(
+        DATABASE_HEALTH_TIMEOUT,
+        sqlx::query("SELECT 1").execute(&state.pool),
+    )
+    .await;
+
+    let (status_code, status, message, database) = match db_check {
+        Ok(Ok(_)) => (
+            StatusCode::OK,
+            "ok",
+            "Servicio backend operativo",
+            "Connected",
+        ),
+        Ok(Err(error)) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "level": "error",
+                    "event": "database_health_check",
+                    "message": error.to_string()
+                })
+            );
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "degraded",
+                "Base de datos no disponible",
+                "Disconnected",
+            )
+        }
+        Err(_) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "level": "error",
+                    "event": "database_health_check",
+                    "message": "La consulta supero el umbral de 3 segundos"
+                })
+            );
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "degraded",
+                "Tiempo de espera agotado al verificar la base de datos",
+                "Disconnected",
+            )
+        }
     };
 
-    Json(StatusResponse {
-        status: "ok".to_string(),
-        message: "Servicio backend operativo".to_string(),
-        database: db_status,
-    })
+    (
+        status_code,
+        Json(StatusResponse {
+            status: status.to_string(),
+            message: message.to_string(),
+            database: database.to_string(),
+        }),
+    )
 }
 
 #[tokio::main]
 async fn main() {
+    STARTED_AT.get_or_init(Instant::now);
     let _ = dotenvy::dotenv();
 
     let database_url = env::var("DATABASE_URL")
@@ -146,11 +302,16 @@ async fn main() {
     println!("✅ Conexion exitosa a Supabase PostgreSQL");
 
     let cors = CorsLayer::permissive();
+    let state = AppState {
+        pool,
+        metrics: Arc::new(RequestMetrics::default()),
+    };
 
     let app = Router::new()
         .route("/", get(api_index))
         .route("/api/health", get(health_check))
-        
+        .route("/api/live", get(live_check))
+        .route("/api/metrics", get(metrics_check))
         // Autenticación
         .route("/api/auth/register", post(handlers::usuarios::crear_usuario))
         .route("/api/auth/login", post(handlers::usuarios::crear_usuario)) // Ajustar con handler auth cuando esté listo
@@ -201,9 +362,9 @@ async fn main() {
 
         // Dashboard Propietario
         .route("/api/v1/propietarios/dashboard", get(handlers::dashboard_propietario))
-
+        .layer(middleware::from_fn_with_state(state.clone(), observe_requests))
         .layer(cors)
-        .with_state(pool);
+        .with_state(state);
 
     let port = env::var("PORT")
         .unwrap_or_else(|_| "3000".to_string())
