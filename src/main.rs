@@ -1,5 +1,5 @@
 use axum::{
-    extract::{MatchedPath, Request, State},
+    extract::{FromRef, MatchedPath, Request, State},
     http::StatusCode,
     middleware::{self, Next},
     response::Response,
@@ -42,6 +42,12 @@ struct RequestMetrics {
 struct AppState {
     pool: PgPool,
     metrics: Arc<RequestMetrics>,
+}
+
+impl FromRef<AppState> for PgPool {
+    fn from_ref(state: &AppState) -> Self {
+        state.pool.clone()
+    }
 }
 
 #[derive(Serialize)]
